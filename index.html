@@ -1,0 +1,504 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Scope Control</title>
+<style>
+  :root { --g:#33ff66; --gd:#0f7a2e; --gdd:#06331a; --bg:#000; --amb:#ffcc33; --red:#ff4444; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  body { margin:0; background:var(--bg); color:var(--g); font-family:"Courier New",ui-monospace,monospace; }
+  #wrap { max-width:640px; margin:0 auto; padding:6px; }
+  #top { display:flex; justify-content:space-between; flex-wrap:wrap; gap:4px 10px; font-size:13px; padding:4px 2px; border-bottom:1px solid var(--gd); }
+  #top b { color:#aaffbb; font-weight:normal; }
+  #msg { min-height:20px; font-size:13px; padding:4px 2px; color:#aaffbb; }
+  #msg.warn { color:var(--amb); }
+  #msg.bad { color:var(--red); }
+  canvas { display:block; width:100%; touch-action:none; border:1px solid var(--gd); background:#000; }
+  #panel { border:1px solid var(--gd); margin-top:6px; padding:6px; }
+  #sel { font-size:14px; min-height:38px; line-height:1.35; }
+  .row { display:flex; gap:6px; margin-top:6px; }
+  button { flex:1; background:#000; color:var(--g); border:1px solid var(--g); font-family:inherit; font-size:14px; padding:10px 0; border-radius:3px; }
+  button:active { background:var(--gdd); }
+  button:disabled { color:var(--gd); border-color:var(--gd); }
+  #strips { margin-top:6px; border:1px solid var(--gd); font-size:13px; }
+  .strip { display:flex; justify-content:space-between; padding:7px 6px; border-bottom:1px solid var(--gdd); }
+  .strip.on { background:var(--gdd); color:#ccffdd; }
+  .strip.cf { color:var(--amb); }
+  #help { font-size:12px; color:var(--gd); padding:8px 2px; line-height:1.5; }
+  #over { position:fixed; inset:0; background:rgba(0,0,0,.88); display:none; align-items:center; justify-content:center; flex-direction:column; text-align:center; z-index:9; }
+  #over h1 { font-size:28px; margin:0 0 10px; }
+  #over p { margin:4px 0 16px; }
+  #over button { flex:none; padding:12px 30px; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="top">
+    <span>SCORE <b id="score">0</b></span>
+    <span>STRIKES <b id="strikes">0/3</b></span>
+    <span>TRAFFIC <b id="traffic">0</b></span>
+    <span>FIELDS <b id="fields">0</b></span>
+    <span id="nextwrap">NEXT FIELD <b id="next">0:00</b></span>
+    <span>CLOCK <b id="clock">0:00</b></span>
+  </div>
+  <div id="msg">SCOPE ONLINE. TAP A TARGET TO SELECT IT.</div>
+  <canvas id="scope"></canvas>
+  <div id="panel">
+    <div id="sel">NO TARGET SELECTED</div>
+    <div class="row">
+      <button id="altDn">ALT -1000</button>
+      <button id="altUp">ALT +1000</button>
+    </div>
+    <div class="row">
+      <button id="spdDn">SPD -10</button>
+      <button id="spdUp">SPD +10</button>
+    </div>
+    <div class="row">
+      <button id="hdgL">HDG -30</button>
+      <button id="dct">DIRECT</button>
+      <button id="hdgR">HDG +30</button>
+    </div>
+    <div class="row">
+      <button id="land">CLEAR LAND</button>
+      <button id="pause">PAUSE</button>
+      <button id="fast">SPEED 1X</button>
+    </div>
+  </div>
+  <div id="strips"></div>
+  <div id="help">
+    ARRIVALS (ARR) enter from the edge. Get them under 5000 FT, 220 KT and inside 15 NM of their field, then hit CLEAR LAND.
+    DEPARTURES (DEP) launch from active fields. Climb them to 9000 FT or higher and send them DIRECT to their exit fix on the ring.
+    Keep 3 NM or 1000 FT between targets. Amber means conflict. Touching targets cost a strike. Three strikes ends the shift.
+    With a target selected, tap open scope to turn it toward that spot. New fields come online on a timer and traffic grows with each one.
+  </div>
+</div>
+<div id="over"><h1 id="overT">SHIFT OVER</h1><p id="overP"></p><button id="again">NEW SHIFT</button></div>
+
+<script>
+(function () {
+  var R = 40;               // airspace radius, nautical miles
+  var TIME_COMP = 8;        // sim seconds per game second
+  var FIELD_EVERY = 90;     // game seconds between new fields
+  var SEP_NM = 3, SEP_FT = 1000;
+  var HIT_NM = 0.6, HIT_FT = 400;
+
+  var AIRPORTS_DEF = [
+    { c:"XDRA", x:-6,  y:4,   rw:90  },
+    { c:"XVEL", x:14,  y:-10, rw:30  },
+    { c:"XOMN", x:-18, y:-14, rw:120 },
+    { c:"XTRS", x:20,  y:16,  rw:180 },
+    { c:"XBRX", x:-20, y:18,  rw:60  },
+    { c:"XZEP", x:4,   y:-26, rw:270 },
+    { c:"XQUA", x:22,  y:-8,  rw:350 },
+    { c:"XMOK", x:-4,  y:24,  rw:220 }
+  ];
+  var FIX_NAMES = ["ZORBA","QUILL","MANGO","VEXOR","PLUMB","RAKKO","SNOOT","TWERP"];
+  var CALL_PRE = ["GRN","OWL","DST","CAC","MSQ","TUM","LIZ","YKA"];
+
+  var cv = document.getElementById("scope"), ctx = cv.getContext("2d");
+  var S = 0, scale = 1, dpr = 1;
+  function resize() {
+    dpr = window.devicePixelRatio || 1;
+    var w = cv.clientWidth;
+    S = w;
+    cv.style.height = w + "px";
+    cv.width = Math.round(w * dpr);
+    cv.height = Math.round(w * dpr);
+    scale = (S / 2 - 14) / R;
+  }
+  window.addEventListener("resize", resize);
+
+  function rad(d) { return d * Math.PI / 180; }
+  function norm(d) { d %= 360; return d < 0 ? d + 360 : d; }
+  function brg(ax, ay, bx, by) { return norm(Math.atan2(bx - ax, by - ay) * 180 / Math.PI); }
+  function dist(ax, ay, bx, by) { return Math.hypot(bx - ax, by - ay); }
+  function toPx(x, y) { return [S / 2 + x * scale, S / 2 - y * scale]; }
+  function pad(n, l) { n = String(n); while (n.length < l) n = "0" + n; return n; }
+  function mmss(t) { t = Math.max(0, Math.floor(t)); return Math.floor(t / 60) + ":" + pad(t % 60, 2); }
+  function rnd(a, b) { return a + Math.random() * (b - a); }
+  function pick(a) { return a[Math.floor(Math.random() * a.length)]; }
+
+  var fixes = FIX_NAMES.map(function (n, i) {
+    var a = i * 45;
+    return { n:n, a:a, x:Math.sin(rad(a)) * R, y:Math.cos(rad(a)) * R };
+  });
+
+  var G;
+  function newGame() {
+    G = {
+      t:0, score:0, strikes:0, planes:[], sel:null, paused:false, mult:1,
+      spawnT:3, nextKind:"ARR", usedCalls:{}, conflicts:{}, over:false,
+      airports: AIRPORTS_DEF.map(function (a, i) {
+        return { c:a.c, x:a.x, y:a.y, rw:a.rw, on: i < 2, at: i < 2 ? 0 : (i - 1) * FIELD_EVERY };
+      })
+    };
+    document.getElementById("over").style.display = "none";
+    say("SCOPE ONLINE. TAP A TARGET TO SELECT IT.");
+  }
+
+  function say(t, cls) {
+    var m = document.getElementById("msg");
+    m.textContent = t;
+    m.className = cls || "";
+  }
+
+  function activeFields() { return G.airports.filter(function (a) { return a.on; }); }
+
+  function newCall() {
+    for (var k = 0; k < 50; k++) {
+      var c = pick(CALL_PRE) + (100 + Math.floor(Math.random() * 900));
+      if (!G.usedCalls[c]) { G.usedCalls[c] = 1; return c; }
+    }
+    return "ZZZ" + Math.floor(Math.random() * 999);
+  }
+
+  function spawnArrival() {
+    var f = pick(activeFields());
+    var a = rnd(0, 360);
+    var x = Math.sin(rad(a)) * R * 0.97, y = Math.cos(rad(a)) * R * 0.97;
+    for (var i = 0; i < G.planes.length; i++) {
+      var p = G.planes[i];
+      if (dist(x, y, p.x, p.y) < 8) return false;
+    }
+    var alt = 1000 * Math.round(rnd(11, 16));
+    var h = norm(brg(x, y, f.x, f.y) + rnd(-25, 25));
+    G.planes.push({
+      cs:newCall(), kind:"ARR", dest:f, x:x, y:y, hdg:h, tHdg:h, alt:alt, tAlt:alt,
+      spd:280, tSpd:280, mode:"HDG", trail:[], trailT:0
+    });
+    return true;
+  }
+
+  function spawnDeparture() {
+    var list = activeFields().filter(function (f) {
+      return !G.planes.some(function (p) { return dist(p.x, p.y, f.x, f.y) < 4 && p.alt < 3000; });
+    });
+    if (!list.length) return false;
+    var f = pick(list);
+    var fx = pick(fixes);
+    G.planes.push({
+      cs:newCall(), kind:"DEP", dest:fx, origin:f, x:f.x, y:f.y, hdg:f.rw, tHdg:f.rw, alt:0, tAlt:5000,
+      spd:150, tSpd:250, mode:"HDG", trail:[], trailT:0
+    });
+    return true;
+  }
+
+  function removePlane(p) {
+    var i = G.planes.indexOf(p);
+    if (i >= 0) G.planes.splice(i, 1);
+    delete G.usedCalls[p.cs];
+    if (G.sel === p) G.sel = null;
+  }
+
+  function turnToward(p, dtSim) {
+    var diff = ((p.tHdg - p.hdg + 540) % 360) - 180;
+    var step = 3 * dtSim;
+    if (Math.abs(diff) <= step) p.hdg = p.tHdg;
+    else p.hdg = norm(p.hdg + (diff > 0 ? step : -step));
+  }
+
+  function step(dtGame) {
+    G.t += dtGame;
+    var dtSim = dtGame * TIME_COMP;
+
+    // fields coming online
+    G.airports.forEach(function (a) {
+      if (!a.on && G.t >= a.at) { a.on = true; say(a.c + " IS NOW ONLINE. TRAFFIC INCREASING.", "warn"); }
+    });
+
+    // spawning
+    var n = activeFields().length;
+    G.spawnT -= dtGame;
+    var cap = 6 + n * 2;
+    if (G.spawnT <= 0) {
+      if (G.planes.length < cap) {
+        var ok = G.nextKind === "ARR" ? spawnArrival() : spawnDeparture();
+        if (ok) G.nextKind = G.nextKind === "ARR" ? "DEP" : "ARR";
+      }
+      G.spawnT = Math.max(5, 26 - n * 3) * rnd(0.8, 1.2);
+    }
+
+    // movement
+    G.planes.slice().forEach(function (p) {
+      if (p.mode === "DCT") {
+        p.tHdg = brg(p.x, p.y, p.dest.x, p.dest.y);
+      } else if (p.mode === "LAND") {
+        var d = dist(p.x, p.y, p.dest.x, p.dest.y);
+        p.tHdg = brg(p.x, p.y, p.dest.x, p.dest.y);
+        p.tAlt = Math.min(p.tAlt, Math.max(0, Math.round(d * 320)));
+        p.tSpd = 150;
+        if (d < 0.7) {
+          G.score += 1;
+          say(p.cs + " LANDED " + p.dest.c + ". +1");
+          removePlane(p);
+          return;
+        }
+      }
+      turnToward(p, dtSim);
+      var climb = 33 * dtSim;
+      if (Math.abs(p.tAlt - p.alt) <= climb) p.alt = p.tAlt; else p.alt += p.tAlt > p.alt ? climb : -climb;
+      var acc = 2 * dtSim;
+      if (Math.abs(p.tSpd - p.spd) <= acc) p.spd = p.tSpd; else p.spd += p.tSpd > p.spd ? acc : -acc;
+      var nm = p.spd / 3600 * dtSim;
+      p.x += Math.sin(rad(p.hdg)) * nm;
+      p.y += Math.cos(rad(p.hdg)) * nm;
+      p.trailT += dtGame;
+      if (p.trailT > 0.8) { p.trailT = 0; p.trail.push([p.x, p.y]); if (p.trail.length > 6) p.trail.shift(); }
+
+      // leaving airspace
+      if (dist(0, 0, p.x, p.y) > R) {
+        if (p.kind === "DEP") {
+          var b = brg(0, 0, p.x, p.y);
+          var off = Math.abs(((b - p.dest.a + 540) % 360) - 180);
+          if (off <= 12 && p.alt >= 9000) { G.score += 1; say(p.cs + " HANDED OFF AT " + p.dest.n + ". +1"); }
+          else { G.score -= 1; say(p.cs + " BAD EXIT. WANTED " + p.dest.n + " AT 9000+. -1", "bad"); }
+        } else {
+          G.score -= 1; say(p.cs + " LEFT THE AIRSPACE. -1", "bad");
+        }
+        removePlane(p);
+      }
+    });
+
+    // separation
+    var now = {};
+    var ps = G.planes;
+    for (var i = 0; i < ps.length; i++) ps[i].cf = false;
+    for (i = 0; i < ps.length; i++) {
+      for (var j = i + 1; j < ps.length; j++) {
+        var a = ps[i], b = ps[j];
+        if (a.alt < 500 || b.alt < 500) continue;
+        var h = dist(a.x, a.y, b.x, b.y), v = Math.abs(a.alt - b.alt);
+        if (h < HIT_NM && v < HIT_FT) {
+          G.strikes += 1;
+          say("COLLISION: " + a.cs + " AND " + b.cs + ". STRIKE " + G.strikes, "bad");
+          removePlane(a); removePlane(b);
+          if (G.strikes >= 3) endGame();
+          return;
+        }
+        if (h < SEP_NM && v < SEP_FT) {
+          a.cf = b.cf = true;
+          var key = a.cs < b.cs ? a.cs + "|" + b.cs : b.cs + "|" + a.cs;
+          now[key] = [a, b];
+          if (!G.conflicts[key]) { G.score -= 1; say("CONFLICT " + a.cs + " / " + b.cs + ". -1", "warn"); }
+        }
+      }
+    }
+    G.conflicts = now;
+  }
+
+  function endGame() {
+    G.over = true;
+    document.getElementById("overP").textContent = "SCORE " + G.score + " IN " + mmss(G.t) + " ON SHIFT";
+    document.getElementById("over").style.display = "flex";
+  }
+
+  // drawing
+  function draw() {
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = "#000";
+    ctx.fillRect(0, 0, S, S);
+    var c = S / 2;
+
+    // range rings
+    ctx.strokeStyle = "#0b4a1f";
+    ctx.lineWidth = 1;
+    for (var r = 10; r <= R; r += 10) {
+      ctx.beginPath(); ctx.arc(c, c, r * scale, 0, Math.PI * 2); ctx.stroke();
+    }
+    ctx.strokeStyle = "#1a8a3a";
+    ctx.beginPath(); ctx.arc(c, c, R * scale, 0, Math.PI * 2); ctx.stroke();
+    ctx.strokeStyle = "#072a12";
+    for (var a = 0; a < 360; a += 30) {
+      ctx.beginPath(); ctx.moveTo(c, c);
+      ctx.lineTo(c + Math.sin(rad(a)) * R * scale, c - Math.cos(rad(a)) * R * scale); ctx.stroke();
+    }
+
+    // sweep
+    var sw = (performance.now() / 1000 * 60) % 360;
+    ctx.save();
+    ctx.translate(c, c);
+    ctx.rotate(rad(sw));
+    for (var k = 0; k < 20; k++) {
+      ctx.fillStyle = "rgba(51,255,102," + (0.10 * (1 - k / 20)) + ")";
+      ctx.beginPath(); ctx.moveTo(0, 0);
+      ctx.arc(0, 0, R * scale, rad(-90 - k * 1.5), rad(-90 - (k + 1) * 1.5), true);
+      ctx.closePath(); ctx.fill();
+    }
+    ctx.restore();
+
+    ctx.font = "11px Courier New, monospace";
+    ctx.textBaseline = "middle";
+
+    // fixes
+    var selFix = G.sel && G.sel.kind === "DEP" ? G.sel.dest : null;
+    fixes.forEach(function (f) {
+      var p = toPx(f.x, f.y);
+      ctx.fillStyle = f === selFix ? "#ccffdd" : "#1fae4a";
+      ctx.beginPath(); ctx.moveTo(p[0], p[1] - 5); ctx.lineTo(p[0] + 5, p[1] + 4); ctx.lineTo(p[0] - 5, p[1] + 4); ctx.closePath(); ctx.fill();
+      var lx = c + Math.sin(rad(f.a)) * (R * scale - 22), ly = c - Math.cos(rad(f.a)) * (R * scale - 14);
+      ctx.textAlign = "center";
+      ctx.fillText(f.n, lx, ly);
+    });
+
+    // airports
+    G.airports.forEach(function (ap) {
+      var p = toPx(ap.x, ap.y);
+      var dx = Math.sin(rad(ap.rw)) * 9, dy = -Math.cos(rad(ap.rw)) * 9;
+      var hot = G.sel && G.sel.kind === "ARR" && G.sel.dest === ap;
+      if (ap.on) {
+        ctx.strokeStyle = hot ? "#ccffdd" : "#33ff66"; ctx.lineWidth = 3;
+        ctx.beginPath(); ctx.moveTo(p[0] - dx, p[1] - dy); ctx.lineTo(p[0] + dx, p[1] + dy); ctx.stroke();
+        ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.arc(p[0], p[1], 15 * scale, 0, Math.PI * 2);
+        ctx.strokeStyle = hot ? "rgba(204,255,221,.5)" : "rgba(51,255,102,.15)"; ctx.setLineDash([3, 4]); ctx.stroke(); ctx.setLineDash([]);
+        ctx.fillStyle = hot ? "#ccffdd" : "#33ff66";
+        ctx.textAlign = "left"; ctx.fillText(ap.c, p[0] + 11, p[1] - 9);
+      } else {
+        ctx.strokeStyle = "#0f5a26"; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.moveTo(p[0] - dx, p[1] - dy); ctx.lineTo(p[0] + dx, p[1] + dy); ctx.stroke();
+        ctx.lineWidth = 1;
+        ctx.fillStyle = "#0f7a2e"; ctx.textAlign = "left";
+        ctx.fillText(ap.c + " " + mmss(ap.at - G.t), p[0] + 11, p[1] - 9);
+      }
+    });
+
+    // conflict lines
+    ctx.strokeStyle = "#ffcc33";
+    Object.keys(G.conflicts).forEach(function (k) {
+      var pr = G.conflicts[k], a = toPx(pr[0].x, pr[0].y), b = toPx(pr[1].x, pr[1].y);
+      ctx.setLineDash([4, 3]); ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke(); ctx.setLineDash([]);
+    });
+
+    // planes
+    var blink = Math.floor(performance.now() / 300) % 2 === 0;
+    G.planes.forEach(function (p) {
+      var q = toPx(p.x, p.y);
+      var col = p.cf ? (blink ? "#ffcc33" : "#aa8822") : (p === G.sel ? "#ccffdd" : "#33ff66");
+      // trail
+      ctx.fillStyle = "rgba(51,255,102,.35)";
+      p.trail.forEach(function (t) { var tp = toPx(t[0], t[1]); ctx.fillRect(tp[0] - 1, tp[1] - 1, 2, 2); });
+      // leader line: one minute ahead
+      var lead = p.spd / 60;
+      var e = toPx(p.x + Math.sin(rad(p.hdg)) * lead, p.y + Math.cos(rad(p.hdg)) * lead);
+      ctx.strokeStyle = col; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(q[0], q[1]); ctx.lineTo(e[0], e[1]); ctx.stroke();
+      // blip
+      ctx.fillStyle = col;
+      if (p.kind === "ARR") ctx.fillRect(q[0] - 3.5, q[1] - 3.5, 7, 7);
+      else { ctx.beginPath(); ctx.arc(q[0], q[1], 4, 0, Math.PI * 2); ctx.fill(); }
+      if (p === G.sel) {
+        ctx.strokeStyle = "#ccffdd"; ctx.beginPath(); ctx.arc(q[0], q[1], 11, 0, Math.PI * 2); ctx.stroke();
+        if (p.mode === "HDG") {
+          var tg = toPx(p.x + Math.sin(rad(p.tHdg)) * 6, p.y + Math.cos(rad(p.tHdg)) * 6);
+          ctx.setLineDash([2, 3]); ctx.beginPath(); ctx.moveTo(q[0], q[1]); ctx.lineTo(tg[0], tg[1]); ctx.stroke(); ctx.setLineDash([]);
+        }
+      }
+      // data block
+      var arrow = p.tAlt > p.alt + 50 ? "^" : (p.tAlt < p.alt - 50 ? "v" : " ");
+      var l1 = p.cs;
+      var l2 = pad(Math.round(p.alt / 100), 3) + arrow + (arrow !== " " ? pad(Math.round(p.tAlt / 100), 3) : "") + " " + Math.round(p.spd / 10);
+      var l3 = p.kind + " " + (p.kind === "ARR" ? p.dest.c : p.dest.n) + (p.mode === "LAND" ? " LND" : (p.mode === "DCT" ? " DCT" : ""));
+      var bx = q[0] + 9, by = q[1] - 18;
+      if (bx > S - 70) bx = q[0] - 75;
+      ctx.textAlign = "left"; ctx.fillStyle = col;
+      ctx.fillText(l1, bx, by); ctx.fillText(l2, bx, by + 12); ctx.fillText(l3, bx, by + 24);
+    });
+  }
+
+  // UI
+  var el = function (id) { return document.getElementById(id); };
+  function refreshUI() {
+    el("score").textContent = G.score;
+    el("strikes").textContent = G.strikes + "/3";
+    el("traffic").textContent = G.planes.length;
+    el("fields").textContent = activeFields().length + "/" + G.airports.length;
+    el("clock").textContent = mmss(G.t);
+    var nxt = G.airports.filter(function (a) { return !a.on; })[0];
+    el("nextwrap").style.display = nxt ? "" : "none";
+    if (nxt) el("next").textContent = nxt.c + " " + mmss(nxt.at - G.t);
+
+    var p = G.sel;
+    if (p) {
+      var target = p.kind === "ARR" ? p.dest.c + " " + dist(p.x, p.y, p.dest.x, p.dest.y).toFixed(1) + " NM" : "EXIT " + p.dest.n;
+      el("sel").innerHTML = p.cs + " " + p.kind + " &nbsp; " + target + "<br>HDG " + pad(Math.round(p.hdg), 3) + " &gt; " + pad(Math.round(p.tHdg), 3) +
+        " &nbsp; ALT " + Math.round(p.alt) + " &gt; " + p.tAlt + " &nbsp; SPD " + Math.round(p.spd) + " &gt; " + p.tSpd;
+    } else {
+      el("sel").textContent = "NO TARGET SELECTED";
+    }
+    var dis = !p || p.mode === "LAND";
+    ["altDn","altUp","spdDn","spdUp","hdgL","hdgR","dct"].forEach(function (id) { el(id).disabled = dis; });
+    el("land").disabled = !p || p.kind !== "ARR" || p.mode === "LAND";
+
+    var html = "";
+    G.planes.slice().sort(function (a, b) { return a.cs < b.cs ? -1 : 1; }).forEach(function (q) {
+      var cls = "strip" + (q === G.sel ? " on" : "") + (q.cf ? " cf" : "");
+      var dst = q.kind === "ARR" ? q.dest.c : q.dest.n;
+      html += '<div class="' + cls + '" data-cs="' + q.cs + '"><span>' + q.cs + " " + q.kind + "</span><span>" + dst + "</span><span>" +
+        pad(Math.round(q.alt / 100), 3) + " " + Math.round(q.spd) + "KT</span><span>" + q.mode + "</span></div>";
+    });
+    el("strips").innerHTML = html || '<div class="strip"><span>NO TRAFFIC</span></div>';
+  }
+
+  el("strips").addEventListener("click", function (e) {
+    var s = e.target.closest(".strip");
+    if (!s || !s.dataset.cs) return;
+    G.sel = G.planes.filter(function (p) { return p.cs === s.dataset.cs; })[0] || null;
+  });
+
+  cv.addEventListener("pointerdown", function (e) {
+    if (G.over) return;
+    var r = cv.getBoundingClientRect();
+    var mx = e.clientX - r.left, my = e.clientY - r.top;
+    var best = null, bd = 22;
+    G.planes.forEach(function (p) {
+      var q = toPx(p.x, p.y), d = Math.hypot(q[0] - mx, q[1] - my);
+      if (d < bd) { bd = d; best = p; }
+    });
+    if (best) { G.sel = best; return; }
+    if (G.sel && G.sel.mode !== "LAND") {
+      var wx = (mx - S / 2) / scale, wy = (S / 2 - my) / scale;
+      G.sel.mode = "HDG";
+      G.sel.tHdg = Math.round(brg(G.sel.x, G.sel.y, wx, wy) / 5) * 5 % 360;
+      say(G.sel.cs + " TURN HEADING " + pad(G.sel.tHdg, 3));
+    }
+  });
+
+  function adj(fn) { return function () { if (G.sel && !G.over) fn(G.sel); }; }
+  el("altUp").onclick = adj(function (p) { p.tAlt = Math.min(20000, p.tAlt + 1000); say(p.cs + " CLIMB " + p.tAlt); });
+  el("altDn").onclick = adj(function (p) { p.tAlt = Math.max(2000, p.tAlt - 1000); say(p.cs + " DESCEND " + p.tAlt); });
+  el("spdUp").onclick = adj(function (p) { p.tSpd = Math.min(320, p.tSpd + 10); say(p.cs + " SPEED " + p.tSpd); });
+  el("spdDn").onclick = adj(function (p) { p.tSpd = Math.max(160, p.tSpd - 10); say(p.cs + " SPEED " + p.tSpd); });
+  el("hdgL").onclick = adj(function (p) { p.mode = "HDG"; p.tHdg = norm(p.tHdg - 30); say(p.cs + " TURN LEFT " + pad(p.tHdg, 3)); });
+  el("hdgR").onclick = adj(function (p) { p.mode = "HDG"; p.tHdg = norm(p.tHdg + 30); say(p.cs + " TURN RIGHT " + pad(p.tHdg, 3)); });
+  el("dct").onclick = adj(function (p) { p.mode = "DCT"; say(p.cs + " DIRECT " + (p.kind === "ARR" ? p.dest.c : p.dest.n)); });
+  el("land").onclick = adj(function (p) {
+    if (p.kind !== "ARR") return;
+    var d = dist(p.x, p.y, p.dest.x, p.dest.y);
+    if (d <= 15 && p.alt <= 5000 && p.spd <= 220) { p.mode = "LAND"; say(p.cs + " CLEARED TO LAND " + p.dest.c); }
+    else say("UNABLE. " + p.cs + " NEEDS UNDER 15 NM, 5000 FT, 220 KT", "warn");
+  });
+  el("pause").onclick = function () { G.paused = !G.paused; el("pause").textContent = G.paused ? "RESUME" : "PAUSE"; };
+  el("fast").onclick = function () { G.mult = G.mult === 1 ? 2 : (G.mult === 2 ? 3 : 1); el("fast").textContent = "SPEED " + G.mult + "X"; };
+  el("again").onclick = function () { newGame(); el("pause").textContent = "PAUSE"; el("fast").textContent = "SPEED 1X"; };
+
+  var last = performance.now(), uiT = 0;
+  function loop(now) {
+    var dt = Math.min(0.1, (now - last) / 1000);
+    last = now;
+    if (!G.paused && !G.over) step(dt * G.mult);
+    draw();
+    uiT += dt;
+    if (uiT > 0.2) { uiT = 0; refreshUI(); }
+    requestAnimationFrame(loop);
+  }
+
+  resize();
+  newGame();
+  refreshUI();
+  requestAnimationFrame(loop);
+})();
+</script>
+<!-- SEAL_BLOCK_HERE -->
+</body>
+</html>
